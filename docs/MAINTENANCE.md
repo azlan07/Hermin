@@ -1,6 +1,10 @@
 # Maintenance dan update
 
-HERMIN dan ketiga aplikasi mempunyai lifecycle terpisah. Updater HERMIN tidak melakukan git pull, pip, npm install, atau migrasi database di aplikasi agent. Username dan root stack mengikuti mesin instalasi, tanpa patch alamat home pada source.
+HERMIN dan ketiga aplikasi mempunyai lifecycle terpisah. Updater HERMIN (`manage.py update`) tidak melakukan git pull, pip, npm install, atau migrasi database di aplikasi agent. Username dan root stack mengikuti mesin instalasi, tanpa patch alamat home pada source.
+
+## Update dari dashboard
+
+**Layanan native → Update aplikasi agent** memeriksa dan menjalankan update Hermes, 9Router dan OpenCode. Hanya layanan yang sedang berjalan yang dihentikan lalu dinyalakan lagi. Sebelum update 9Router, database disalin ke `STACK/hermin/backups/router-update-*/` dan build lama dipulihkan bila build baru gagal. Data OpenCode tidak dicadangkan otomatis. Jangan restart HERMIN selama update berjalan. Langkah manual di bawah tetap berlaku.
 
 ## Sebelum update agent
 

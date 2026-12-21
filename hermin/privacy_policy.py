@@ -64,19 +64,23 @@ def with_policy(name: str, text: str) -> str:
 
 def native_config(config: dict) -> dict:
     result = copy.deepcopy(config)
-    result.setdefault("terminal", {})["backend"] = "local"
-    result.setdefault("approvals", {}).update({
+    for key in ("terminal", "approvals", "security", "memory", "skills"):
+        if not isinstance(result.get(key), dict):
+            result[key] = {}
+    # An isolated backend (docker, ssh, ...) is stricter than local; never downgrade it.
+    result["terminal"].setdefault("backend", "local")
+    result["approvals"].update({
         "mode": "manual", "cron_mode": "deny", "single_query_mode": "deny",
         "unattended_mode": "deny", "mcp_reload_confirm": True,
         "destructive_slash_confirm": True,
     })
     result["command_allowlist"] = []
-    result.setdefault("security", {}).update({
+    result["security"].update({
         "allow_lazy_installs": False, "redact_secrets": True,
         "protected_instruction_files": True,
     })
-    result.setdefault("memory", {})["write_approval"] = True
-    result.setdefault("skills", {})["write_approval"] = True
+    result["memory"]["write_approval"] = True
+    result["skills"]["write_approval"] = True
     return result
 
 

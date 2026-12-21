@@ -194,7 +194,7 @@ python3 manage.py update --root "$HOME/server-lokal"
 
 Pemeriksaan hanya mengirim permintaan metadata commit ke GitHub. Update mengambil `origin/main` dengan fast-forward, menolak perubahan lokal, lalu menjalankan installer dari source terbaru. Backup dibuat sebelum file runtime/unit diganti. Startup yang gagal memulihkan file sebelumnya. Repo bisa sudah berada pada commit baru saat pemasangan gagal; perbaiki penyebabnya lalu jalankan install lagi.
 
-Data Hermes, konfigurasi OpenCode, dan database 9Router tidak ditimpa updater HERMIN. [Panduan maintenance](docs/MAINTENANCE.md) menjelaskan backup, rollback, dan update ketiga aplikasi. Perubahan upstream bisa memerlukan penyesuaian integrasi; jalankan tes dan doctor sesudah update. HERMIN tidak melakukan update agent secara otomatis.
+Data Hermes, konfigurasi OpenCode, dan database 9Router tidak ditimpa updater HERMIN. [Panduan maintenance](docs/MAINTENANCE.md) menjelaskan backup, rollback, dan update ketiga aplikasi. Perubahan upstream bisa memerlukan penyesuaian integrasi; jalankan tes dan doctor sesudah update. HERMIN tidak melakukan update agent secara otomatis; tombol cek dan jalankan update ada di **Layanan native → Update aplikasi agent**.
 
 ## Akses server melalui SSH / Tailscale
 
