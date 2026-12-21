@@ -12,7 +12,6 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -26,7 +25,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import yaml
-from opencode_web import web_state as opencode_web_state, control as opencode_web_control
+from agent_updates import AgentUpdates
+from opencode_web import CLI as OPENCODE_CLI, web_state as opencode_web_state, control as opencode_web_control
 from privacy_policy import native_config, policy_present, with_policy
 from skill_manager import SkillManager
 from settings import ROOT, STATE, ADMIN_USER
@@ -43,7 +43,6 @@ ENV_FILE = ROOT / "hermes" / "data" / ".env"
 OPENCODE_CONFIG = Path.home() / ".config" / "opencode" / "opencode.json"
 CONFIG = ROOT / "hermes" / "data" / "config.yaml"
 DATA = ROOT / "hermes" / "data"
-SESSIONS_DB = DATA / "state.db"
 SECURITY_DIR = ROOT / "hermes" / "security"
 ADMIN_TOKEN_FILE = SECURITY_DIR / "hermin-admin-token"
 TEXT_FILES = {
@@ -59,6 +58,7 @@ NOUS_RECOMMENDATIONS = DATA / "cache" / "nous_recommended_cache.json"
 NOUS_METADATA = DATA / "cache" / "endpoint_model_metadata.json"
 CSRF = secrets.token_urlsafe(32)
 SKILLS = SkillManager(ROOT)
+AGENTS = AgentUpdates(ROOT, Path.home(), OPENCODE_CLI)
 OVERVIEW = Overview(ROOT, Path.home(), ROUTER_USAGE_DB)
 
 
@@ -87,7 +87,47 @@ STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
 def read(path: Path) -> str:
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    try:
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+    except UnicodeDecodeError:
+        raise ValueError(f"{path} bukan teks UTF-8 yang valid; perbaiki file itu lalu muat ulang.") from None
+
+
+def mapping(value: object, key: str) -> dict:
+    """A config section that is missing, null or scalar counts as empty."""
+    section = value.get(key) if isinstance(value, dict) else None
+    return section if isinstance(section, dict) else {}
+
+
+def model_section(config: dict) -> dict:
+    # A fresh Hermes install writes model: "" and the short form is model: vendor/name.
+    value = config.get("model")
+    if isinstance(value, str):
+        return {"default": value} if value else {}
+    return value if isinstance(value, dict) else {}
+
+
+def version_of(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def stale(path: Path, payload: dict) -> dict | None:
+    if payload.get("version") == version_of(read(path)):
+        return None
+    return {"ok": False, "conflict": True,
+            "error": f"{path.name} berubah di disk sejak dimuat (misalnya ditulis agent). Belum disimpan."}
+
+
+def is_local_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}
+    except ValueError:
+        return False
+
+
+def env_key(left: str) -> str:
+    return re.sub(r"^export\s+", "", left.strip())
 
 
 def parse_env(contents: str) -> dict[str, str]:
@@ -97,7 +137,7 @@ def parse_env(contents: str) -> dict[str, str]:
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
         key, value = stripped.split("=", 1)
-        key = key.strip()
+        key = env_key(key)
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             result[key] = value.strip().strip('"').strip("'")
     return result
@@ -107,8 +147,10 @@ def set_env_value(contents: str, key: str, value: str) -> str:
     """Replace one .env entry without exposing or changing unrelated values."""
     lines = contents.splitlines()
     entry = f"{key}={value}"
-    matches = [i for i, line in enumerate(lines) if re.match(rf"^\s*{re.escape(key)}\s*=", line)]
+    matches = [i for i, line in enumerate(lines) if re.match(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=", line)]
     if matches:
+        if re.match(r"^\s*export\s", lines[matches[0]]):
+            entry = "export " + entry
         lines[matches[0]] = entry
         for index in reversed(matches[1:]):
             del lines[index]
@@ -129,6 +171,8 @@ def safe_backup(path: Path) -> None:
 
 
 def atomic_write(path: Path, value: str, mode: int | None = None) -> None:
+    if path.is_symlink():
+        path = path.resolve()  # Write through dotfile links instead of replacing them.
     path.parent.mkdir(parents=True, exist_ok=True)
     old_mode = path.stat().st_mode & 0o777 if path.exists() else (mode or 0o600)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -192,14 +236,35 @@ def restore_privacy() -> dict:
     if not isinstance(config, dict):
         raise ValueError("config.yaml harus berisi objek konfigurasi.")
     updates = {CONFIG: yaml.safe_dump(native_config(config), sort_keys=False, allow_unicode=True)}
-    updates.update({path: with_policy(name, read(path)) for name, path in TEXT_FILES.items()})
+    skipped = []
+    limits = memory_limits(config)
+    for name, path in TEXT_FILES.items():
+        old = read(path)
+        new = with_policy(name, old)
+        # Hermes refuses memory writes past its limit, so never push a file over it.
+        if name in limits and new != old and len(new) > limits[name]:
+            skipped.append(f"{path.name} dilewati: pangkas {len(new) - limits[name]} karakter dulu (batas {limits[name]})")
+        else:
+            updates[path] = new
     for path, contents in updates.items():
         safe_backup(path)
         atomic_write(path, contents, 0o600)
-    return {"ok": True, "message": "Aturan privasi dipulihkan. Buka sesi Hermes baru untuk memakai Soul/memory terbaru. Ini instruksi perilaku, bukan sandbox."}
+    message = "Aturan privasi dipulihkan. Buka sesi Hermes baru untuk memakai Soul/memory terbaru. Ini instruksi perilaku, bukan sandbox."
+    if skipped:
+        message = "Aturan diterapkan sebagian. " + "; ".join(skipped) + "."
+    return {"ok": True, "partial": bool(skipped), "message": message}
 
 
-def get_models(env: dict[str, str], base_url: str) -> dict:
+def memory_limits(config: dict) -> dict[str, int]:
+    memory = mapping(config, "memory")
+    result = {}
+    for name, key, default in (("memory", "memory_char_limit", 2200), ("user_memory", "user_char_limit", 1375)):
+        value = memory.get(key)
+        result[name] = value if isinstance(value, int) and value > 0 else default
+    return result
+
+
+def get_models(env: dict[str, str], base_url: str, timeout: int = 30) -> dict:
     url = base_url.rstrip("/") + "/models"
     cache_key = hashlib.sha256((url + "\0" + env.get("OPENAI_API_KEY", "")).encode()).hexdigest()
 
@@ -221,7 +286,7 @@ def get_models(env: dict[str, str], base_url: str) -> dict:
     request = urllib.request.Request(url, headers=headers)
     try:
         # 9Router refreshes live catalogs from multiple providers before answering.
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             data = json.load(response)
         raw_models = data.get("data", data.get("models", []))
         models = []
@@ -270,10 +335,10 @@ def opencode_model_state() -> dict:
     try:
         config = json.loads(read(OPENCODE_CONFIG))
     except json.JSONDecodeError as exc:
-        return {"ok": False, "error": f"JSON OpenCode tidak valid pada baris {exc.lineno}."}
-    if not isinstance(config, dict) or not isinstance(config.get("provider"), dict):
+        return {"ok": False, "error": f"JSON OpenCode tidak valid pada baris {exc.lineno}. Komentar dan koma akhir (JSONC) belum didukung."}
+    providers = (config.get("provider") or {}) if isinstance(config, dict) else None
+    if not isinstance(providers, dict):
         return {"ok": False, "error": "Bagian provider di konfigurasi OpenCode tidak valid."}
-    providers = config["provider"]
     router = providers.get("9router", {})
     router_options = router.get("options", {}) if isinstance(router, dict) else {}
     router_options = router_options if isinstance(router_options, dict) else {}
@@ -365,7 +430,12 @@ def save_opencode_models(payload: dict) -> dict:
     return {"ok": True, "message": "Model OpenCode disimpan. Sesi baru memakai default ini; pilihan model pada sesi aktif dapat tetap berlaku."}
 
 
-def state() -> dict:
+def service_files() -> dict:
+    files = {name: read(path) for name, path in SERVICE_UNITS.items()}
+    return {"files": files, "versions": {name: version_of(text) for name, text in files.items()}}
+
+
+def state(model_timeout: int = 5) -> dict:
     env_text = read(ENV_FILE)
     env = parse_env(env_text)
     try:
@@ -375,7 +445,9 @@ def state() -> dict:
         config_error = str(exc)
     else:
         config_error = ""
-    model = config.get("model", {}) if isinstance(config, dict) else {}
+    config = config if isinstance(config, dict) else {}
+    model = model_section(config)
+    texts = {key: read(path) for key, path in TEXT_FILES.items()}
     status = run(["systemctl", "--user", "show", "hermes-gateway.service",
                   "--property=ActiveState", "--property=SubState", "--property=ExecStart"], timeout=5)
     fields = dict(line.split("=", 1) for line in status["stdout"].splitlines() if "=" in line)
@@ -395,15 +467,14 @@ def state() -> dict:
                  "Status": dashboard_fields.get("SubState", "")}] if status["ok"] and dashboard_status["ok"] else []
     router_url = str((model.get("base_url") if model.get("provider") == "custom" else None)
                      or env.get("OPENAI_BASE_URL") or "http://127.0.0.1:20128/v1")
-    models = get_models(env, router_url) if router_url.startswith(("http://127.0.0.1", "http://localhost")) else {
+    models = get_models(env, router_url, model_timeout) if is_local_url(router_url) else {
         "ok": False, "models": [], "count": 0, "url": router_url,
         "error": "Untuk keamanan, pemeriksaan model hanya dilakukan ke 9Router lokal (localhost)."}
     return {
         "csrf": CSRF,
-        "files": {"service_hermes": read(SERVICE_UNITS["hermes"]),
-                  "service_dashboard": read(SERVICE_UNITS["dashboard"]),
-                  "service_router": read(SERVICE_UNITS["router"]), "config": read(CONFIG)},
-        "texts": {key: read(path) for key, path in TEXT_FILES.items()},
+        "texts": texts,
+        "versions": {key: version_of(text) for key, text in texts.items()},
+        "limits": memory_limits(config),
         "secrets": {"api_key_set": bool(env.get("OPENAI_API_KEY"))},
         # Never return arbitrary env values: the file may contain unrelated tokens.
         "environment": {"OPENAI_BASE_URL": env.get("OPENAI_BASE_URL", ""),
@@ -411,8 +482,7 @@ def state() -> dict:
         "model": {"provider": model.get("provider", "custom"),
                   "default": model.get("default") or model.get("model") or "",
                   "base_url": router_url,
-                  "key_env": model.get("key_env", "OPENAI_API_KEY"),
-                  "terminal_backend": (config.get("terminal") or {}).get("backend", "local")},
+                  "key_env": model.get("key_env", "OPENAI_API_KEY")},
         "config_error": config_error,
         "hermes": {"running": running, "services": services,
                    "output": status["stderr"] if not status["ok"] else ""},
@@ -422,16 +492,16 @@ def state() -> dict:
                            "enabled": router_enabled["ok"]},
         "opencode_web": opencode_web_state(),
         "router": models,
-        "usage": get_usage_stats(),
         "overview_models": overview_models(),
         "nous_models": get_nous_models(),
         "security": {"mode": "sandbox" if any("run_sandbox.py" in source for source in
                          (fields.get("ExecStart", ""), dashboard_fields.get("ExecStart", "")))
                      else "native" if fields.get("ExecStart") and dashboard_fields.get("ExecStart") else "unknown",
-                     "policy_installed": policy_present({key: read(path) for key, path in TEXT_FILES.items()}),
-                     "approval_mode": (config.get("approvals") or {}).get("mode", "smart"),
-                     "lazy_installs": (config.get("security") or {}).get("allow_lazy_installs", True),
-                     "redact_secrets": (config.get("security") or {}).get("redact_secrets", True),
+                     "policy_installed": policy_present(texts),
+                     "terminal_backend": mapping(config, "terminal").get("backend", "local"),
+                     "approval_mode": mapping(config, "approvals").get("mode", "smart"),
+                     "lazy_installs": mapping(config, "security").get("allow_lazy_installs", True),
+                     "redact_secrets": mapping(config, "security").get("redact_secrets", True),
                      "autostart": hermes_enabled["ok"]},
         "files_present": {"services": all(path.exists() for path in SERVICE_UNITS.values()),
                           "env": ENV_FILE.exists(), "config": CONFIG.exists()},
@@ -488,6 +558,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._security():
             return
+        try:
+            self._get()
+        except ConnectionError:
+            pass
+        except Exception as exc:
+            self._send(500, {"ok": False, "error": str(exc) if isinstance(exc, ValueError)
+                             else f"{type(exc).__name__}: {exc}"})
+
+    def _get(self) -> None:
         path = urlparse(self.path).path
         if path == "/":
             self._send(200, read(HERE / "index.html"), "text/html")
@@ -505,6 +584,8 @@ class Handler(BaseHTTPRequestHandler):
                        "application/javascript" if path.endswith(".js") else "text/css")
         elif path == "/api/opencode/web":
             self._send(200, {**opencode_web_state(), "csrf": CSRF})
+        elif path == "/api/agents":
+            self._send(200, {"job": AGENTS.job(), "csrf": CSRF})
         elif path == "/api/update":
             self._send(200, check_update())
         elif path == "/api/skills":
@@ -515,8 +596,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, state())
         elif path == "/api/opencode":
             self._send(200, opencode_model_state())
-        elif path == "/api/sessions":
-            self._send(200, {"sessions": list_sessions()})
+        elif path == "/api/services":
+            self._send(200, service_files())
         elif path == "/api/usage":
             try:
                 period = parse_qs(urlparse(self.path).query).get("period", ["24h"])[0]
@@ -524,7 +605,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send(400, {"error": str(exc)})
         elif path == "/api/env/full":
-            self._send(200, {"csrf": CSRF, "text": read(ENV_FILE)})
+            text = read(ENV_FILE)
+            self._send(200, {"csrf": CSRF, "text": text, "version": version_of(text)})
         else:
             self.send_error(404)
 
@@ -532,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._security():
             return
         if self.headers.get("X-CSRF-Token") != CSRF:
-            self.send_error(403, "Token sesi tidak valid; muat ulang dashboard.")
+            self._send(403, {"ok": False, "error": "Token sesi tidak valid; muat ulang halaman dashboard."})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -544,6 +626,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.save_model(payload)
             elif action in {"opencode-open", "opencode-start", "opencode-stop", "opencode-restart"}:
                 result = opencode_web_control(action.removeprefix("opencode-"))
+            elif action == "agent-check":
+                result = AGENTS.check(str(payload.get("tool", "")))
+            elif action == "agent-update":
+                result = AGENTS.start(str(payload.get("tool", "")))
             elif action == "skill-control":
                 result = SKILLS.control(str(payload.get("id", "")), str(payload.get("operation", "")))
             elif action == "save-opencode-models":
@@ -561,13 +647,14 @@ class Handler(BaseHTTPRequestHandler):
             elif action in {"router-start", "router-stop", "router-restart", "router-shutdown", "router-logs"}:
                 result = control_service("router", action.removeprefix("router-"))
             elif action == "refresh-models":
-                current = state()
+                current = state(model_timeout=30)
                 result = {"ok": current["router"]["ok"], "data": current["router"]}
             elif action == "refresh-nous-models":
                 result = refresh_nous_models()
             else:
                 result = {"ok": False, "error": "Aksi tidak dikenal."}
-            self._send(200 if result.get("ok") else 400, result)
+            conflict = result.get("conflict") or result.get("needs_confirm")
+            self._send(200 if result.get("ok") else 409 if conflict else 400, result)
         except (ValueError, json.JSONDecodeError) as exc:
             self._send(400, {"ok": False, "error": str(exc)})
         except OSError as exc:
@@ -586,9 +673,9 @@ class Handler(BaseHTTPRequestHandler):
             config = {}
         if not isinstance(config, dict):
             return {"ok": False, "error": "config.yaml harus berupa YAML object."}
-        model = config.setdefault("model", {})
-        if not isinstance(model, dict):
+        if not isinstance(config.get("model"), (dict, str, type(None))):
             return {"ok": False, "error": "Bagian model di config.yaml tidak valid."}
+        model = config["model"] = model_section(config)
         provider = str(payload.get("provider", "custom")).strip()
         if provider not in {"custom", "nous"}:
             return {"ok": False, "error": "Provider yang didukung dashboard ini: custom (9Router) atau nous (Nous Portal)."}
@@ -651,13 +738,20 @@ class Handler(BaseHTTPRequestHandler):
         for line in contents.splitlines():
             stripped = line.strip()
             if stripped and not stripped.startswith("#") and "=" in stripped:
-                key = stripped.split("=", 1)[0].strip()
+                key = env_key(stripped.split("=", 1)[0])
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                     return {"ok": False, "error": f"Nama variabel tidak valid: {key}"}
                 keys.append(key)
         duplicates = sorted({k for k in keys if keys.count(k) > 1})
         if duplicates:
             return {"ok": False, "error": "Variabel duplikat: " + ", ".join(duplicates)}
+        if conflict := stale(ENV_FILE, payload):
+            return conflict
+        before, after = parse_env(read(ENV_FILE)), parse_env(contents)
+        emptied = sorted(key for key, value in before.items() if value and not after.get(key))
+        if emptied and not payload.get("confirm_empty"):
+            return {"ok": False, "needs_confirm": True,
+                    "error": "Nilai variabel ini akan dikosongkan atau dihapus: " + ", ".join(emptied)}
         safe_backup(ENV_FILE)
         atomic_write(ENV_FILE, contents.rstrip() + "\n", 0o600)
         return {"ok": True, "message": "File .env disimpan dengan izin 600. Restart layanan Hermes agar perubahan diterapkan."}
@@ -670,15 +764,20 @@ class Handler(BaseHTTPRequestHandler):
         contents = str(payload.get("text", ""))
         if len(contents.encode("utf-8")) > 100_000 or "[Service]" not in contents or "ExecStart=" not in contents:
             return {"ok": False, "error": "Unit systemd harus memuat [Service] dan ExecStart, maksimal 100 KB."}
-        old = read(path)
+        if conflict := stale(path, payload):
+            return conflict
+        existed, old = path.exists(), read(path)
         safe_backup(path)
         atomic_write(path, contents, 0o644)
         checked = run(["systemd-analyze", "verify", str(path)], timeout=20)
         if not checked["ok"]:
-            atomic_write(path, old, 0o644)
+            if existed:
+                atomic_write(path, old, 0o644)
+            else:
+                path.unlink(missing_ok=True)  # An empty unit file would mask the service.
             return {"ok": False, "error": "Unit systemd tidak valid; perubahan dibatalkan. " + (checked["stderr"] or checked["stdout"])[-1000:]}
         reload_result = run(["systemctl", "--user", "daemon-reload"], timeout=15)
-        return {"ok": True, "message": ("Unit tersimpan dan daemon dimuat ulang. Restart layanan untuk menerapkan perubahan."
+        return {"ok": True, "version": version_of(read(path)), "message": ("Unit tersimpan dan daemon dimuat ulang. Restart layanan untuk menerapkan perubahan."
                                          if reload_result["ok"] else
                                          "Unit tersimpan. Jalankan systemctl --user daemon-reload di terminal biasa sebelum restart.")}
 
@@ -690,9 +789,12 @@ class Handler(BaseHTTPRequestHandler):
         contents = str(payload.get("text", ""))
         if len(contents.encode("utf-8")) > 200_000:
             return {"ok": False, "error": "Batas ukuran file adalah 200 KB."}
+        if conflict := stale(path, payload):
+            return conflict
         safe_backup(path)
         atomic_write(path, contents, 0o600)
-        return {"ok": True, "message": f"{path.name} disimpan. Perubahan Soul/memory berlaku pada sesi baru atau setelah dimuat ulang Hermes."}
+        return {"ok": True, "version": version_of(read(path)), "message": f"{path.name} disimpan. Perubahan Soul/memory berlaku pada sesi baru atau setelah dimuat ulang Hermes."}
+
 
 def get_nous_models() -> list[dict]:
     """Combine Hermes' curated IDs with Portal's cached free picks and pricing."""
@@ -796,40 +898,6 @@ def refresh_nous_models() -> dict:
     return {"ok": bool(updated) or bool(models), "models": models,
             "message": "Katalog Nous diperbarui." if updated else "Memakai cache Hermes; Portal belum dapat dihubungi.",
             "warning": ", ".join(errors)}
-
-
-def connect_sessions_db():
-    if not SESSIONS_DB.exists():
-        return None
-    db = sqlite3.connect(f"file:{SESSIONS_DB}?mode=ro", uri=True, timeout=0.5)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA query_only=ON")
-    return db
-
-
-def list_sessions() -> list[dict]:
-    sessions: list[dict] = []
-    db = connect_sessions_db()
-    stores = [(db, "", None)] if db is not None else []
-    for store, instance_id, port in stores:
-        try:
-            rows = store.execute("""SELECT id, source, title, started_at, last_activity_at, ended_at,
-                                message_count, profile_name FROM sessions
-                                WHERE hidden=0 AND archived=0
-                                ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 300""").fetchall()
-            for row in rows:
-                sessions.append({"id": row["id"], "source": row["source"],
-                                 "title": row["title"] or "Sesi tanpa judul",
-                                 "started_at": row["started_at"], "last_activity_at": row["last_activity_at"],
-                                 "active": row["ended_at"] is None, "messages": row["message_count"] or 0,
-                                 "profile": row["profile_name"] or "default",
-                                 "instance_id": instance_id, "url": f"http://127.0.0.1:{port}/chat" if port else ""})
-        except sqlite3.Error:
-            pass
-        finally:
-            store.close()
-    sessions.sort(key=lambda item: item["last_activity_at"] or item["started_at"] or 0, reverse=True)
-    return sessions[:300]
 
 
 if __name__ == "__main__":

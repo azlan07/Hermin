@@ -41,9 +41,12 @@ class SkillManager:
         warnings = []
         try:
             config = yaml.safe_load((self.hermes / 'config.yaml').read_text()) or {}
-            for p in config.get('skills', {}).get('external_dirs', []):
+            config = config if isinstance(config, dict) else {}
+            skills, terminal = (config.get(key) if isinstance(config.get(key), dict) else {}
+                                for key in ('skills', 'terminal'))
+            for p in skills.get('external_dirs') or []:
                 entries.append((Path(os.path.expanduser(p)), 'Hermes'))
-            cwd = config.get('terminal', {}).get('cwd')
+            cwd = terminal.get('cwd')
             if cwd and Path(cwd).is_absolute():
                 for folder in ('.agents/skills', '.hermes/skills'):
                     entries.append((Path(cwd) / folder, 'Hermes'))
@@ -82,7 +85,9 @@ class SkillManager:
                 for path in selected:
                     actual = path.resolve()
                     key = str(actual).removesuffix(PAUSED)
+                    links = [str(p) for p in (directory, path) if p.is_symlink()]
                     if key in found:
+                        found[key]['links'] += [p for p in links if p not in found[key]['links']]
                         if app not in found[key]['apps']:
                             found[key]['apps'].append(app)
                         continue
@@ -108,7 +113,7 @@ class SkillManager:
                     except (OSError, UnicodeError, ValueError, yaml.YAMLError) as exc:
                         error = str(exc)[:180]
                     paused = actual.name.endswith(PAUSED)
-                    found[key] = {'id': hashlib.sha256(key.encode()).hexdigest(), 'name': title,
+                    found[key] = {'id': hashlib.sha256(key.encode()).hexdigest(), 'name': title, 'links': links,
                                   'apps': [app], 'kind': 'Instruksi', 'path': str(actual),
                                   'description': description, 'error': error,
                                   'status': 'error' if error else 'paused' if paused else 'available',
@@ -161,7 +166,7 @@ class SkillManager:
             status = 'error' if error else 'available' if enabled else 'paused'
             detail = error
             if key == 'headroom' and not error:
-                status = 'unknown' if health is None else 'running' if health.get('running') else 'error' if enabled else 'stopped'
+                status = 'unknown' if health is None else 'running' if health.get('running') else 'error' if enabled else 'paused'
                 detail = ('Status proses belum terbaca.' if health is None else
                           'Routing kompresi aktif tetapi proses tidak berjalan.' if enabled and not health.get('running') else '')
                 description += ' Routing ' + ('aktif.' if enabled else 'dipause.')
@@ -227,8 +232,14 @@ class SkillManager:
                 return {'ok': True, 'message': 'File skill valid dan sudah dibaca ulang. Buka sesi baru untuk memuat instruksi terbaru; proses agent tidak direstart.'}
             if operation == 'delete':
                 target = path.parent if path.name in ('SKILL.md', 'SKILL.md' + PAUSED) else path
+                links = [Path(p) for p in item['links'] if Path(p).resolve() in (target, path)]
                 dest = self.archive(target)
+                (dest / 'manifest.json').write_text(json.dumps(
+                    {'original': str(target), 'links': [str(p) for p in links]}, indent=2))
                 shutil.move(str(target), str(dest / target.name))
+                for index, link in enumerate(links):
+                    if link.is_symlink():
+                        shutil.move(str(link), str(dest / f'link-{index}-{link.name}'))
             elif operation == 'pause' and not item['paused']:
                 dest = Path(str(path) + PAUSED)
                 if dest.exists():

@@ -7,6 +7,9 @@ let confirmTrigger = null;
 let activeProvider = 'custom';
 let modelSelections = {custom:'', nous:''};
 let opencodeData = null;
+let modelDirty = false;
+let lastUsage;
+const PAGE_TITLES = {skills:'Skill manager', overview:'Ringkasan', model:'Model & koneksi', opencode:'OpenCode', memory:'Soul & memory', privacy:'Privasi', services:'Layanan native', env:'Environment'};
 
 function notice(message, kind = 'success') {
   const root = $('toast-stack');
@@ -18,8 +21,10 @@ function notice(message, kind = 'success') {
   const copy = document.createElement('span'); copy.textContent = message;
   const close = document.createElement('button'); close.type = 'button'; close.className = 'toast-close'; close.textContent = '×'; close.setAttribute('aria-label', 'Tutup notifikasi');
   close.addEventListener('click', () => toast.remove());
+  [...(root.children || [])].filter((old) => old.textContent === toast.textContent).forEach((old) => old.remove());
   toast.append(icon, copy, close); root.append(toast);
-  window.setTimeout(() => { toast.classList.add('leaving'); window.setTimeout(() => toast.remove(), 250); }, 5200);
+  // Errors can carry long systemd output, so they stay until closed.
+  if (kind !== 'error') window.setTimeout(() => { toast.classList.add('leaving'); window.setTimeout(() => toast.remove(), 250); }, 5200);
 }
 
 function confirmDialog({title, message, confirmLabel = 'Lanjutkan', danger = false}) {
@@ -50,8 +55,13 @@ async function api(url, body) {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(url, options);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  let data = null;
+  try { data = await response.json(); } catch { /* HTML error page */ }
+  if (!response.ok || data === null) {
+    const error = new Error(data?.error || data?.stderr || data?.data?.error || `HTTP ${response.status}: respons server tidak bisa dibaca. Muat ulang halaman.`);
+    error.data = data || {};
+    throw error;
+  }
   return data;
 }
 
@@ -61,15 +71,16 @@ function pill(id, text, good) {
   el.className = `status-pill ${good ? '' : 'off'}`;
 }
 
-function updateEditor(id, value) {
+function updateEditor(id, value, version) {
   const editor = $(id);
-  if (!editor.dataset.dirty) editor.value = value;
+  // A dirty editor keeps its old version, so saving over newer content is refused.
+  if (!editor.dataset.dirty) { editor.value = value; editor.dataset.version = version || ''; }
   updateEditorStatus(editor);
 }
 
 function updateEditorStatus(editor) {
   const name = editor.id.replace(/-editor$/, '');
-  if ($(`${name}-count`)) $(`${name}-count`).textContent = `${editor.value.length.toLocaleString('id-ID')} karakter`;
+  if ($(`${name}-count`)) $(`${name}-count`).textContent = `${editor.value.length.toLocaleString('id-ID')}${editor.dataset.limit ? ` / ${Number(editor.dataset.limit).toLocaleString('id-ID')}` : ''} karakter`;
   if ($(`${name}-save-state`)) $(`${name}-save-state`).textContent = editor.dataset.dirty ? 'Belum disimpan' : 'Tersimpan';
 }
 
@@ -81,6 +92,7 @@ function renderPrivacy(security) {
   $('native-summary').textContent = security.policy_installed
     ? 'Soul & memory meminta persetujuan sebelum akses. Pembatas teknis folder tidak aktif pada mode native.'
     : 'Instruksi privasi belum lengkap. Terapkan ulang aturan dari menu Privasi.';
+  $('privacy-backend').textContent = !security.terminal_backend ? '—' : security.terminal_backend === 'local' ? 'local · langsung di komputer ini' : security.terminal_backend;
   $('privacy-approval').textContent = security.approval_mode === 'manual' ? 'Manual · tanya untuk perintah berisiko' : `Perlu dicek · ${security.approval_mode}`;
   $('privacy-install').textContent = security.lazy_installs ? 'Aktif · perlu dinonaktifkan' : 'Dinonaktifkan';
   $('privacy-secrets').textContent = security.redact_secrets ? 'Aktif' : 'Tidak aktif';
@@ -88,6 +100,7 @@ function renderPrivacy(security) {
 }
 
 function renderUsage(usage) {
+  lastUsage = usage;
   const available = !!usage?.available;
   const input = Number(usage?.prompt_tokens || 0), output = Number(usage?.completion_tokens || 0), total = input + output;
   const compact = value => new Intl.NumberFormat('id-ID', {notation:'compact', maximumFractionDigits:1}).format(value);
@@ -105,7 +118,7 @@ function renderUsage(usage) {
   $('usage-input').textContent = `Input ${compact(input)}`; $('usage-output').textContent = `Output ${compact(output)}`;
   $('usage-input-bar').style.width = total ? `${input / total * 100}%` : '0%'; $('usage-output-bar').style.width = total ? `${output / total * 100}%` : '0%';
   $('usage-top-model').textContent = usage?.top_model || 'Belum ada';
-  $('usage-note').textContent = `${usage?.partial ? 'Cakupan sebagian. ' : ''}${usage?.note || 'Catatan lokal belum tersedia.'}`;
+  $('usage-note').textContent = `${usage?.partial ? 'Cakupan sebagian. ' : ''}${usage?.error || usage?.note || 'Catatan lokal belum tersedia.'}`;
   $('usage-sources').replaceChildren();
   for (const source of usage?.sources || []) {
     const card = document.createElement('div'); const title = document.createElement('span'); title.textContent = source.name;
@@ -142,7 +155,7 @@ function renderModels(models = []) {
   const list = $('model-list');
   const normalized = models.map((model) => typeof model === 'string' ? {id:model,label:model,kind:'model',provider:'',detail:''} : model);
   const isCombo = (model) => String(model.kind).toLowerCase().includes('combo') || String(model.id).toLowerCase().startsWith('combo/');
-  if ($('provider').value === 'custom') renderModelOptions(normalized, current?.model?.default);
+  if ($('provider').value === 'custom') renderModelOptions(normalized, modelSelections.custom || current?.model?.default);
   $('model-count').textContent = normalized.length;
   if (!normalized.length) {
     list.innerHTML = '<div class="empty-state">Belum ada model terbaca. Cek status 9Router dan API key.</div>';
@@ -153,7 +166,7 @@ function renderModels(models = []) {
     const row = document.createElement('div'); row.className = 'model-row';
     const name = document.createElement('span'); name.textContent = `${isCombo(model) ? 'COMBO · ' : ''}${model.id}`;
     const choose = document.createElement('button'); choose.textContent = 'Pakai'; choose.type = 'button';
-    choose.addEventListener('click', () => { $('provider').value = 'custom'; toggleProvider(); $('model-id').value = model.id; modelSelections.custom = model.id; showPage('model'); });
+    choose.addEventListener('click', () => { $('provider').value = 'custom'; toggleProvider(); $('model-id').value = model.id; modelSelections.custom = model.id; modelDirty = true; showPage('model'); });
     row.append(name, choose); list.append(row);
   });
   if (normalized.length > 8) {
@@ -214,17 +227,18 @@ function populate(data) {
   document.querySelectorAll('[data-router-action="restart"], [data-router-action="stop"]').forEach((button) => { button.hidden = !routerOnline; });
   document.querySelectorAll('[data-router-action="shutdown"]').forEach((button) => { button.hidden = !data.router_service?.enabled; });
   $('router-power-state').textContent = routerOnline ? 'RUNNING' : (data.router_service?.enabled ? 'STOPPED' : 'SHUTDOWN');
-  $('router-service-logs').hidden = true;
   const model = data.model || {};
   $('services-status').textContent = data.config_error ? 'Config bermasalah' : (data.files_present.services && data.files_present.config ? 'Lengkap' : 'Perlu dicek');
   $('services-detail').textContent = data.config_error ? data.config_error.slice(0, 70) : 'Unit systemd + config.yaml ditemukan';
   pill('services-pill', data.config_error ? 'CHECK' : 'READY', !data.config_error);
-  modelSelections = {custom: '', nous: ''};
-  modelSelections[model.provider === 'nous' ? 'nous' : 'custom'] = model.default || '';
-  activeProvider = model.provider === 'nous' ? 'nous' : 'custom';
-  $('provider').value = model.provider === 'nous' ? 'nous' : 'custom';
-  $('base-url').value = model.base_url || 'http://127.0.0.1:20128/v1';
-  $('model-id').value = model.default || '';
+  if (!modelDirty) {
+    modelSelections = {custom: '', nous: ''};
+    modelSelections[model.provider === 'nous' ? 'nous' : 'custom'] = model.default || '';
+    activeProvider = model.provider === 'nous' ? 'nous' : 'custom';
+    $('provider').value = model.provider === 'nous' ? 'nous' : 'custom';
+    $('base-url').value = model.base_url || 'http://127.0.0.1:20128/v1';
+    $('model-id').value = model.default || '';
+  }
   toggleProvider();
   $('model-connection-title').textContent = data.router.ok ? '9Router tersambung' : 'Belum tersambung';
   $('model-connection-copy').textContent = data.router.ok ? `${data.router.count} model terbaca dari ${data.router.url}.` : (data.router.error || `Mencoba ${data.router.url}`);
@@ -233,15 +247,13 @@ function populate(data) {
   $('router-key-help').textContent = data.secrets.api_key_set ? 'Key lama tetap dipakai jika kolom ini kosong. Key baru disimpan di hermes/data/.env.' : 'Key disimpan di hermes/data/.env dan tidak ditampilkan kembali oleh dashboard.';
   $('env-key-title').textContent = data.secrets.api_key_set ? 'API key sudah diatur' : 'API key belum diatur';
   $('env-base-url').textContent = data.environment.OPENAI_BASE_URL || 'Tidak diatur di .env';
-  updateEditor('service-hermes-editor', data.files.service_hermes || '');
-  updateEditor('service-dashboard-editor', data.files.service_dashboard || '');
-  updateEditor('service-router-editor', data.files.service_router || '');
-  updateEditor('soul-editor', (data.texts || {}).soul || '');
-  updateEditor('memory-editor', (data.texts || {}).memory || '');
-  updateEditor('user-memory-editor', (data.texts || {}).user_memory || '');
+  $('memory-editor').dataset.limit = data.limits?.memory || '';
+  $('user-memory-editor').dataset.limit = data.limits?.user_memory || '';
+  updateEditor('soul-editor', data.texts?.soul || '', data.versions?.soul);
+  updateEditor('memory-editor', data.texts?.memory || '', data.versions?.memory);
+  updateEditor('user-memory-editor', data.texts?.user_memory || '', data.versions?.user_memory);
   renderModels(data.router.models || []);
-  renderNetwork(data);
-  if ($('usage-period').value === '24h') renderUsage(data.usage);
+  renderNetwork(data, lastUsage);
   renderPrivacy(data.security || {});
   $('last-refresh').textContent = `Diperbarui ${new Date().toLocaleTimeString('id-ID', {hour:'2-digit', minute:'2-digit'})}`;
   if (data.router.error) $('router-detail').title = data.router.error;
@@ -330,10 +342,16 @@ async function loadOpencode() {
 }
 
 function showPage(name) {
-  document.querySelectorAll('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.page === name));
+  if (!PAGE_TITLES[name]) name = 'overview';
+  if ((location.hash.slice(1) || 'overview') !== name) history.pushState(null, '', `#${name}`);
+  document.querySelectorAll('.nav-item').forEach((el) => {
+    const selected = el.dataset.page === name;
+    el.classList.toggle('active', selected);
+    if (selected) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current');
+  });
   document.querySelectorAll('.page').forEach((el) => el.classList.toggle('active', el.id === `page-${name}`));
-  const titles = {skills:'Skill manager', overview:'Ringkasan', model:'Model & koneksi', opencode:'OpenCode', memory:'Soul & memory', privacy:'Privasi', services:'Layanan native', env:'Environment'};
-  $('page-title').textContent = titles[name] || 'Dashboard';
+  $('page-title').textContent = PAGE_TITLES[name];
+  if (name === 'services') { loadServices(); loadAgentJob(); }
   if (name === 'opencode') loadOpencode();
   if (name === 'skills') window.loadSkills?.();
   window.scrollTo({top:0, behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
@@ -341,9 +359,20 @@ function showPage(name) {
 
 async function refresh() {
   $('refresh').disabled = true;
-  try { populate(await api('/api/state')); if ($('usage-period').value !== '24h') await loadUsage(); }
+  try {
+    populate(await api('/api/state'));
+    loadUsage();
+    if ($('page-services').classList.contains('active')) await loadServices();
+  }
   catch (error) { notice(`Gagal memuat status: ${error.message}`, 'error'); }
   finally { $('refresh').disabled = false; }
+}
+
+async function loadServices() {
+  try {
+    const data = await api('/api/services');
+    for (const name of ['hermes', 'dashboard', 'router']) updateEditor(`service-${name}-editor`, data.files[name], data.versions[name]);
+  } catch (error) { notice(`Unit systemd gagal dibaca: ${error.message}`, 'error'); }
 }
 
 async function loadUsage() {
@@ -360,7 +389,10 @@ async function action(name, successText) {
     const result = await api('/api/action', { action: name });
     if (!result.ok) throw new Error(result.stderr || result.error || 'Perintah gagal.');
     notice(successText, 'success');
-    if (name === 'logs') $('logs').textContent = result.stdout || '(log kosong)';
+    if (name === 'logs') {
+      $('logs').textContent = $('service-logs').textContent = result.stdout || '(log kosong)';
+      $('service-logs').hidden = false;
+    }
     await refresh();
   } catch (error) { notice(error.message, 'error'); }
   finally { buttons.forEach((b) => b.disabled = false); }
@@ -371,10 +403,20 @@ async function save(payload, successFallback, editorId) {
     const result = await api('/api/action', payload);
     if (!result.ok) throw new Error(result.error || result.stderr || 'Gagal menyimpan.');
     notice(result.message || successFallback, 'success');
-    if (editorId && $(editorId).value === payload.text) delete $(editorId).dataset.dirty;
+    if (editorId) {
+      $(editorId).dataset.version = result.version || '';
+      if ($(editorId).value === payload.text) delete $(editorId).dataset.dirty;
+    }
     await refresh();
     return true;
-  } catch (error) { notice(error.message, 'error'); return false; }
+  } catch (error) {
+    notice(error.message, 'error');
+    if (error.data?.conflict && editorId && await confirmDialog({title:'Muat versi terbaru?', message:'Perubahanmu di editor akan dibuang. Pilih Batal untuk menyalinnya dulu.', confirmLabel:'Buang & muat', danger:true})) {
+      delete $(editorId).dataset.dirty;
+      await refresh();
+    }
+    return false;
+  }
 }
 
 document.querySelectorAll('[data-page]').forEach((el) => el.addEventListener('click', () => showPage(el.dataset.page)));
@@ -393,10 +435,12 @@ $('save-opencode').addEventListener('click', async () => {
 });
 $('usage-period').addEventListener('change', loadUsage);
 $('refresh-usage').addEventListener('click', loadUsage);
-$('provider').addEventListener('change', toggleProvider);
-$('model-id').addEventListener('change', () => { modelSelections[$('provider').value] = $('model-id').value; });
+$('provider').addEventListener('change', () => { modelDirty = true; toggleProvider(); });
+$('base-url').addEventListener('input', () => { modelDirty = true; });
+$('model-id').addEventListener('change', () => { modelDirty = true; modelSelections[$('provider').value] = $('model-id').value; });
 $('nous-free-only').addEventListener('change', () => renderModelOptions(current?.nous_models || [], modelSelections.nous || $('model-id').value));
 document.querySelectorAll('.quick-choice').forEach((button) => button.addEventListener('click', () => {
+  modelDirty = true;
   $('provider').value = button.dataset.provider;
   if (button.dataset.provider === 'custom') $('base-url').value = current?.model?.base_url || 'http://127.0.0.1:20128/v1';
   toggleProvider();
@@ -456,6 +500,7 @@ $('save-model').addEventListener('click', async () => {
       base_url:$('base-url').value, api_key:provider === 'custom' ? $('router-api-key').value : ''});
     if (!result.ok) throw new Error(result.error || 'Gagal mengganti model.');
     notice(result.message || 'Model disimpan.', 'success');
+    modelDirty = false;
     $('router-api-key').value = '';
     $('router-api-key').type = 'password';
     $('toggle-router-key').textContent = 'Tampilkan';
@@ -476,7 +521,7 @@ $('save-model').addEventListener('click', async () => {
 document.querySelectorAll('[data-save-service]').forEach((button) => button.addEventListener('click', async () => {
   const name = button.dataset.saveService;
   if (!(await confirmDialog({title:`Simpan unit ${name}?`, message:'HERMIN membuat backup, memvalidasi unit systemd, lalu memuat ulang daemon.', confirmLabel:'Simpan unit'}))) return;
-  await save({action:'save-service', name, text:$(`service-${name}-editor`).value}, 'Unit tersimpan.', `service-${name}-editor`);
+  await save({action:'save-service', name, text:$(`service-${name}-editor`).value, version:$(`service-${name}-editor`).dataset.version}, 'Unit tersimpan.', `service-${name}-editor`);
 }));
 document.querySelectorAll('[data-router-action]').forEach((button) => button.addEventListener('click', async () => {
   const verb = button.dataset.routerAction;
@@ -492,33 +537,43 @@ document.querySelectorAll('[data-save-text]').forEach((button) => button.addEven
   const names = {soul:'soul-editor', memory:'memory-editor', user_memory:'user-memory-editor'};
   const name = button.dataset.saveText;
   button.disabled = true;
-  try { await save({action:'save-text', name, text:$(names[name]).value}, 'File disimpan.', names[name]); }
+  try { await save({action:'save-text', name, text:$(names[name]).value, version:$(names[name]).dataset.version}, 'File disimpan.', names[name]); }
   finally { button.disabled = false; }
 }));
 $('reveal-env').addEventListener('click', async () => {
   if (!(await confirmDialog({title:'Buka editor rahasia?',message:'Nilai environment sensitif akan tampil di layar ini.',confirmLabel:'Buka editor'}))) return;
   try {
-    const response = await fetch('/api/env/full'); const data = await response.json();
-    $('env-editor').value = data.text; $('env-editor-panel').hidden = false;
+    const data = await api('/api/env/full');
+    $('env-editor').value = data.text; $('env-editor').dataset.version = data.version; $('env-editor-panel').hidden = false;
     $('reveal-env').hidden = true; $('hide-env').hidden = false; isEnvOpen = true;
   } catch (error) { notice(`Tidak bisa membuka .env: ${error.message}`, 'error'); }
 });
-$('hide-env').addEventListener('click', () => {
+function lockEnv() {
   $('env-editor').value = ''; delete $('env-editor').dataset.dirty; $('env-editor-panel').hidden = true;
   $('reveal-env').hidden = false; $('hide-env').hidden = true; isEnvOpen = false;
+}
+$('hide-env').addEventListener('click', async () => {
+  if ($('env-editor').dataset.dirty && !(await confirmDialog({title:'Buang perubahan .env?', message:'Editan yang belum disimpan akan hilang.', confirmLabel:'Buang', danger:true}))) return;
+  lockEnv();
 });
+async function saveEnv(confirmEmpty = false) {
+  try {
+    const result = await api('/api/action', {action:'save-env', text:$('env-editor').value, version:$('env-editor').dataset.version, confirm_empty:confirmEmpty});
+    notice(result.message, 'success');
+    lockEnv();
+    await refresh();
+  } catch (error) {
+    if (error.data?.needs_confirm) {
+      if (await confirmDialog({title:'Kosongkan nilai?', message:error.message, confirmLabel:'Tetap simpan', danger:true})) await saveEnv(true);
+      return;
+    }
+    notice(error.data?.conflict ? `${error.message} Salin editanmu, kunci kembali, lalu buka lagi.` : error.message, 'error');
+  }
+}
 $('save-env').addEventListener('click', async () => {
   if (!isEnvOpen) return;
   if (!(await confirmDialog({title:'Simpan environment?',message:'File akan disimpan dengan izin akses ketat dan nilainya tidak dimasukkan ke log.',confirmLabel:'Simpan'}))) return;
-  const wasOpen = isEnvOpen;
-  try {
-    const result = await api('/api/action', {action:'save-env', text:$('env-editor').value});
-    if (!result.ok) throw new Error(result.error || 'Gagal menyimpan .env');
-    notice(result.message, 'success');
-    $('env-editor').value = ''; delete $('env-editor').dataset.dirty; $('env-editor-panel').hidden = true;
-    $('reveal-env').hidden = false; $('hide-env').hidden = true; isEnvOpen = false;
-    await refresh();
-  } catch (error) { notice(error.message, 'error'); if (wasOpen) $('env-editor-panel').hidden = false; }
+  await saveEnv();
 });
 
 document.querySelectorAll('textarea').forEach((editor) => editor.addEventListener('input', () => {
@@ -552,7 +607,7 @@ $('restore-privacy').addEventListener('click', async () => {
   if (document.querySelector('.memory-editor[data-dirty]')) {
     notice('Simpan perubahan Soul/memory dahulu sebelum menerapkan ulang aturan.', 'error'); return;
   }
-  if (!(await confirmDialog({title:'Terapkan ulang aturan privasi?', message:'Blok aturan standar diperbarui di Soul, memory, dan profil. Konfirmasi perintah berisiko memakai mode manual; instalasi otomatis dimatikan. Buka sesi baru setelah selesai.', confirmLabel:'Terapkan aturan'}))) return;
+  if (!(await confirmDialog({title:'Terapkan ulang aturan privasi?', message:'Blok aturan standar diperbarui di Soul, memory, dan profil. Konfirmasi perintah berisiko memakai mode manual; instalasi otomatis dimatikan; daftar command_allowlist dikosongkan. config.yaml ditulis ulang sehingga komentar di dalamnya hilang (backup dibuat). Backend terminal yang sudah diatur tidak diubah. Buka sesi baru setelah selesai.', confirmLabel:'Terapkan aturan'}))) return;
   $('restore-privacy').disabled = true;
   try { await save({action:'restore-privacy'}, 'Aturan privasi diperbarui.'); }
   finally { $('restore-privacy').disabled = false; }
@@ -569,6 +624,9 @@ document.addEventListener('keydown', (event) => {
   else if (!event.shiftKey && document.activeElement === buttons.at(-1)) { event.preventDefault(); buttons[0].focus(); }
 });
 
+window.addEventListener('popstate', () => showPage(location.hash.slice(1)));
+// After skills.js, which provides loadSkills.
+document.addEventListener('DOMContentLoaded', () => { if (location.hash) showPage(location.hash.slice(1)); });
 refresh();
 window.setInterval(() => {
   if (!document.hidden && $('confirm-modal').hidden && !document.querySelector('input:focus, select:focus, textarea:focus')) refresh();
@@ -590,6 +648,34 @@ $('check-update').addEventListener('click', async () => {
   } catch (error) { $('update-status').textContent = `Pemeriksaan gagal: ${error.message}`; }
   finally { $('check-update').disabled = false; }
 });
+
+let agentTimer;
+async function loadAgentJob() {
+  window.clearTimeout(agentTimer);
+  try {
+    const data = await api('/api/agents'); csrf = data.csrf;
+    const job = data.job;
+    document.querySelectorAll('[data-agent-update], [data-agent-check]').forEach((button) => { button.disabled = job.running; });
+    if (!job.tool) return;
+    $('agent-job').textContent = job.message; $('agent-job').hidden = false;
+    $('agent-log').textContent = job.log; $('agent-log').hidden = !job.log;
+    if (job.running) agentTimer = window.setTimeout(loadAgentJob, 3000);
+  } catch (error) { notice(`Status update gagal dibaca: ${error.message}`, 'error'); }
+}
+document.querySelectorAll('[data-agent-check]').forEach((button) => button.addEventListener('click', async () => {
+  const status = $(`agent-${button.dataset.agentCheck}-status`);
+  button.disabled = true; status.textContent = 'Memeriksa…';
+  try { status.textContent = (await api('/api/action', {action:'agent-check', tool:button.dataset.agentCheck})).message; }
+  catch (error) { status.textContent = error.message; }
+  finally { button.disabled = false; }
+}));
+document.querySelectorAll('[data-agent-update]').forEach((button) => button.addEventListener('click', async () => {
+  const tool = button.dataset.agentUpdate;
+  const name = {hermes:'Hermes', router:'9Router', opencode:'OpenCode'}[tool];
+  if (!(await confirmDialog({title:`Update ${name}?`, message:`Layanan ${name} dihentikan selama update dan sesi aktif terputus. Proses bisa berlangsung beberapa menit.`, confirmLabel:'Jalankan update', danger:true}))) return;
+  try { notice((await api('/api/action', {action:'agent-update', tool})).message); $(`agent-${tool}-status`).textContent = 'Lihat hasil di bawah.'; await loadAgentJob(); }
+  catch (error) { notice(error.message, 'error'); }
+}));
 
 $('network-motion').addEventListener('click', () => {
   const paused = document.querySelector('.network-panel').classList.toggle('paused');

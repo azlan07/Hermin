@@ -2,6 +2,12 @@
 
 ## Unreleased · main
 
+- Tombol cek dan jalankan update untuk Hermes, 9Router, dan OpenCode di menu Layanan native.
+- Perbaikan dari audit 2026-12-21: dashboard tetap hidup pada `config.yaml` yang tidak lazim; pemulihan privasi tidak menurunkan backend terminal dan menghormati batas memory; restore menangani skill symlink, beda filesystem, dan batas path; backup menyertakan folder `bin/`/`tools/` di dalam skill.
+- Editor Soul/memory/.env/unit menolak menimpa file yang berubah di disk; pengosongan nilai `.env` meminta konfirmasi; `export` diterima.
+- Secret dari config/unit tidak lagi dikirim lewat `/api/state`; endpoint `/api/sessions` dihapus.
+- Perbaikan UI: log layanan terlihat, pilihan model tidak ter-reset, pesan error utuh, halaman tersimpan di URL, copy dan tata letak.
+
 - Panduan setup resmi diperjelas: path Hermes eksplisit, npm prefix OpenCode v2, source 9Router, PATH/nvm/systemd, pemisahan repo/data, dan alur setup baru versus restore.
 
 - Logo HERMIN direkonstruksi menjadi SVG outlined dan PNG HD transparan; dua preview dashboard ditambahkan ke README.

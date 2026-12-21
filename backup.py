@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -16,6 +18,9 @@ SKIP_DIRS = {'node_modules', '__pycache__', '.git', '.aws', '.codex', '.agents',
              'installs', 'tools', 'bin', '.venv', 'venv', '.uv-cache', '.uv-python',
              'cache', '.cache', 'audio_cache', 'image_cache', 'logs', 'backups',
              'runtime', 'headroom'}
+# Inside a skill, names like bin/ or tools/ are the skill's own content.
+SKILL_SKIP_DIRS = {'node_modules', '__pycache__', '.git', '.aws', '.codex', '.venv', 'venv',
+                   '.uv-cache', '.uv-python', '.cache'}
 
 
 def locations(root, home):
@@ -46,15 +51,18 @@ def stopped_services(enabled=True):
             raise RuntimeError('Data tersimpan, tetapi layanan gagal dinyalakan: '+', '.join(failures))
 
 
-def walk(folder, ancestors=frozenset()):
+def walk(folder, ancestors=frozenset(), in_skills=False, skipped=None):
     real = folder.resolve()
     if real in ancestors:
         return
     for path in sorted(folder.iterdir()):
-        if path.name in SKIP_DIRS or path.name.endswith(('.lock','.pid','.sock','-wal','-shm')):
+        if path.name.endswith(('.lock','.pid','.sock','-wal','-shm')):
             continue
         if path.is_dir():
-            yield from walk(path, ancestors | {real})
+            if path.name in (SKILL_SKIP_DIRS if in_skills else SKIP_DIRS):
+                if skipped is not None:skipped.append(str(path))
+                continue
+            yield from walk(path, ancestors | {real}, in_skills or path.name == 'skills', skipped)
         elif path.is_file():
             yield path
 
@@ -71,11 +79,12 @@ def backup(root, home, output=None):
     output.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     manifest = {'format':1,'version':'0.0.1-beta','root':str(root),'home':str(home),'files':{}}
+    skipped = []
     try:
         with os.fdopen(fd,'wb') as target, tarfile.open(fileobj=target,mode='w:gz',dereference=True) as archive:
             for component, folder in locations(root,home).items():
                 if not folder.is_dir():continue
-                for path in walk(folder):
+                for path in walk(folder, in_skills=component.endswith('-skills'), skipped=skipped):
                     name = 'payload/'+component+'/'+path.relative_to(folder).as_posix()
                     info = archive.gettarinfo(str(path.resolve()),arcname=name)
                     info.uid=info.gid=0;info.uname=info.gname='';info.mode=0o600
@@ -88,6 +97,8 @@ def backup(root, home, output=None):
             import io
             data=json.dumps(manifest,indent=2).encode();info=tarfile.TarInfo('manifest.json');info.size=len(data);info.mode=0o600
             archive.addfile(info,io.BytesIO(data))
+        if skipped:
+            print(f'{len(skipped)} folder runtime/cache tidak dimasukkan ke backup:', *skipped, sep='\n  ', file=sys.stderr)
         return output
     except BaseException:
         output.unlink(missing_ok=True)
@@ -133,17 +144,24 @@ def restore(root, home, archive_path, overwrite=False):
     root.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.hermin-restore-',dir=root) as work:
         stage=Path(work);manifest=validate_extract(archive_path,stage)
-        plan=[]
+        planned={};outside=[]
+        # A skill may be a link into another managed folder; follow it there, never outside them.
+        managed=[folder.resolve() for folder in locations(root,home).values()]
         for component, folder in locations(root,home).items():
             source=stage/'payload'/component
             if not source.exists():continue
             base=folder.resolve()
             for item in source.rglob('*'):
                 if not item.is_file():continue
-                dest=base/item.relative_to(source)
-                if dest.is_symlink() or not dest.resolve().is_relative_to(base):raise ValueError('Tujuan restore mengarah ke symlink di luar direktori data.')
+                requested=base/item.relative_to(source)
+                dest=requested.resolve()
+                if not any(dest.is_relative_to(allowed) for allowed in managed):
+                    outside.append(str(requested));continue
                 if dest.exists() and not overwrite:raise ValueError('File sudah ada; gunakan --overwrite setelah meninjau backup: '+str(dest))
-                plan.append((item,dest))
+                planned[dest]=item
+        plan=[(item,dest) for dest,item in planned.items()]
+        if outside:
+            print(f'{len(outside)} file dilewati karena symlink-nya keluar dari direktori data:', *outside, sep='\n  ', file=sys.stderr)
         if not plan:raise ValueError('Backup tidak berisi data.')
         recovery=root/'hermin/backups'/('pre-restore-'+uuid.uuid4().hex)
         recovery.mkdir(parents=True,mode=0o700)
@@ -158,13 +176,21 @@ def restore(root, home, archive_path, overwrite=False):
                 if saved:shutil.copy2(dest,saved);saved.chmod(0o600)
                 journal[dest]=saved
             (recovery/'manifest.json').write_text(json.dumps({str(k):str(v) if v else None for k,v in journal.items()},indent=2))
+            paths={manifest['root']:str(root),manifest['home']:str(home)}
+            # One pass and only whole path segments: /home/al must not rewrite /home/alice.
+            old_paths=re.compile('(?:'+'|'.join(map(re.escape,sorted(paths,key=len,reverse=True)))+r')(?=$|[/\\\s"\'`:;,)\]}<>|]|\.(?!\w))')
             for item,dest in plan:
                 dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
                 if item.suffix in ('.json','.jsonc','.yaml','.yml','.md','.env') or item.name=='.env':
                     try:
-                        text=item.read_text();text=text.replace(manifest['root'],str(root)).replace(manifest['home'],str(home));item.write_text(text)
+                        item.write_text(old_paths.sub(lambda match:paths[match.group()],item.read_text()))
                     except UnicodeError:pass
-                os.replace(item,dest)
+                # Staging may be on another filesystem; rename only within the destination folder.
+                handle,temporary=tempfile.mkstemp(prefix='.hermin-',dir=dest.parent);os.close(handle)
+                try:
+                    shutil.copy2(item,temporary);os.replace(temporary,dest)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
             for dest in targets-{dest for _,dest in plan}:dest.unlink(missing_ok=True)
         except BaseException:
             for dest,saved in journal.items():

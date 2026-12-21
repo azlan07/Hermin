@@ -84,7 +84,7 @@
     if (busy || (stale && operation !== 'open')) return;
     if (operation !== 'open') {
       let message;
-      if (operation === 'delete') message = `${item.name} akan dipindahkan ke backup dan tidak dimuat di sesi baru. Percakapan lama masih bisa menyimpan instruksinya.`;
+      if (operation === 'delete') message = `${item.name} akan dipindahkan ke backup dan tidak dimuat di sesi baru. Percakapan lama masih bisa menyimpan instruksinya.${item.links?.length ? ` Skill ini dipakai bersama; tautan berikut ikut dicabut: ${item.links.join(', ')}` : ''}`;
       else if (item.kind === 'Proses') message = operation === 'pause' ? 'Permintaan berikutnya akan melewati Headroom. Proses kompresinya tetap hidup.' : 'Headroom akan dijalankan atau direstart, lalu kompresi diaktifkan di 9Router.';
       else if (item.kind === 'Instruksi') message = operation === 'restart' ? `Periksa ulang file ${item.name}. Proses agent tidak direstart. Buka sesi baru untuk memakai instruksi terbaru.` : `${item.name} akan ${operation === 'pause' ? 'dipause' : 'diaktifkan'} untuk sesi baru. Perubahan pada folder bersama juga berlaku untuk agent lain yang membacanya.`;
       else message = operation === 'restart' ? `Baca ulang pengaturan ${item.name}. Status aktif atau pause tetap sama.` : `${item.name} akan ${operation === 'pause' ? 'dipause' : 'diaktifkan'} pada permintaan model berikutnya.`;
